@@ -106,6 +106,69 @@ def get_admin_overrides():
     return admin_values
 
 
+def build_nested_dict(flat_dict):
+    """
+    Convert a flat dict with dotted keys into a nested dict structure.
+    E.g. {'net.ipv4.ip_forward': '1'} -> {'net': {'ipv4': {'ip_forward': '1'}}}
+    E.g. {'net.ipv4.ip_forward': {'default': '0', 'current': '1'}} ->
+         {'net': {'ipv4': {'ip_forward': {'default': '0', 'current': '1'}}}}
+    """
+    result = {}
+    for key, value in flat_dict.items():
+        parts = key.split(".")
+        current = result
+        for part in parts[:-1]:
+            if part not in current:
+                current[part] = {}
+            elif not isinstance(current[part], dict):
+                current[part] = {"_value": current[part]}
+            current = current[part]
+        last = parts[-1]
+        if isinstance(value, dict):
+            current[last] = value
+        elif last in current and isinstance(current[last], dict):
+            current[last]["_value"] = value
+        else:
+            current[last] = value
+    return result
+
+
+def flatten_nested_dict(nested, prefix=""):
+    """
+    Convert a nested dict back to flat dict with dotted keys.
+    Only leaf values (non-dict or dicts without nested structure) are included.
+    E.g. {'net': {'ipv4': {'ip_forward': '1'}}} -> {'net.ipv4.ip_forward': '1'}
+    """
+    result = {}
+    for key, value in nested.items():
+        full_key = f"{prefix}.{key}" if prefix else key
+        if isinstance(value, dict):
+            # Check if this dict represents a leaf (has non-dict values or _value)
+            if "_value" in value:
+                result[full_key] = value["_value"]
+            elif any(not isinstance(v, dict) for v in value.values()):
+                # This is a leaf info dict (e.g. {default: '0', current: '1'})
+                result[full_key] = value
+            else:
+                # Recurse into nested structure
+                flattened = flatten_nested_dict(value, full_key)
+                result.update(flattened)
+        else:
+            result[full_key] = value
+    return result
+
+
+def get_nested_keys(nested, prefix=""):
+    """Get all keys from a nested dict, including intermediate namespace keys."""
+    keys = set()
+    for key, value in nested.items():
+        full_key = f"{prefix}.{key}" if prefix else key
+        keys.add(full_key)
+        if isinstance(value, dict):
+            keys.update(get_nested_keys(value, full_key))
+    return keys
+
+
 def compute_diff(current_values, default_values, admin_values):
     """
     Compute three-way diff: current vs defaults vs admin overrides.
@@ -142,6 +205,22 @@ def compute_diff(current_values, default_values, admin_values):
     return changed_from_default, admin_set, runtime_only
 
 
+def compute_nested_diff(current_values, default_values, admin_values):
+    """
+    Compute three-way diff with nested key support.
+    Returns categorized changes as nested dict structures.
+    """
+    changed_from_default, admin_set, runtime_only = compute_diff(
+        current_values, default_values, admin_values
+    )
+
+    nested_admin = build_nested_dict(admin_set)
+    nested_changed = build_nested_dict(changed_from_default)
+    nested_runtime = build_nested_dict(runtime_only)
+
+    return nested_changed, nested_admin, nested_runtime
+
+
 def format_value(value):
     """Format a sysctl value for display, handling binary-ish values."""
     if value is None:
@@ -149,6 +228,30 @@ def format_value(value):
     if len(value) > 60:
         return value[:57] + "..."
     return value
+
+
+def print_nested_tree(nested, indent=0):
+    """Print a nested dict as a tree structure."""
+    lines = []
+    for key in sorted(nested.keys()):
+        value = nested[key]
+        if isinstance(value, dict):
+            if "_value" in value:
+                lines.append(f"{'  ' * indent}{key} = {value['_value']}")
+            elif any(not isinstance(v, dict) for v in value.values()):
+                # This is a leaf info dict — print key = current value
+                if "current" in value:
+                    lines.append(f"{'  ' * indent}{key} = {value['current']}")
+                elif "_value" in value:
+                    lines.append(f"{'  ' * indent}{key} = {value['_value']}")
+                else:
+                    lines.append(f"{'  ' * indent}{key}")
+            else:
+                lines.append(f"{'  ' * indent}{key}")
+                lines.extend(print_nested_tree(value, indent + 1))
+        else:
+            lines.append(f"{'  ' * indent}{key} = {value}")
+    return lines
 
 
 def print_report(changed_from_default, admin_set, runtime_only, show_all=False):
@@ -200,21 +303,73 @@ def print_report(changed_from_default, admin_set, runtime_only, show_all=False):
     print(divider)
 
 
-def print_json_output(changed_from_default, admin_set, runtime_only):
+def print_nested_report(nested_changed, nested_admin, nested_runtime):
+    """Print a human-readable report with nested key hierarchy."""
+    divider = "=" * 72
+
+    if nested_admin:
+        print(divider)
+        print("ADMIN-OVERRIDE CHANGES (set in config, differ from default)")
+        print(divider)
+        for line in print_nested_tree(nested_admin):
+            print(f"  {line}")
+        print()
+
+    if nested_changed:
+        print(divider)
+        print("RUNTIME CHANGES (differ from default, no admin config found)")
+        print(divider)
+        for line in print_nested_tree(nested_changed):
+            print(f"  {line}")
+        print()
+
+    if nested_runtime:
+        print(divider)
+        print("RUNTIME-ONLY KEYS (exist in kernel but not in defaults)")
+        print(divider)
+        for line in print_nested_tree(nested_runtime):
+            print(f"  {line}")
+        print()
+
+    if not nested_admin and not nested_changed and not nested_runtime:
+        print("No differences found. All sysctl values match defaults.")
+        return
+
+    flat_admin = flatten_nested_dict(nested_admin)
+    flat_changed = flatten_nested_dict(nested_changed)
+    flat_runtime = flatten_nested_dict(nested_runtime)
+    total = len(flat_admin) + len(flat_changed) + len(flat_runtime)
+    print(divider)
+    print(f"Summary: {total} difference(s) found")
+    print(f"  Admin overrides:  {len(flat_admin)}")
+    print(f"  Runtime changes:  {len(flat_changed)}")
+    print(f"  Runtime-only keys: {len(flat_runtime)}")
+    print(divider)
+
+
+def print_json_output(changed_from_default, admin_set, runtime_only,
+                      nested_changed=None, nested_admin=None, nested_runtime=None):
     """Print machine-readable JSON output."""
     import json
 
-    output = {
-        "admin_overrides": {
-            k: v for k, v in sorted(admin_set.items())
-        },
-        "runtime_changes": {
-            k: v for k, v in sorted(changed_from_default.items())
-        },
-        "runtime_only_keys": {
-            k: v for k, v in sorted(runtime_only.items())
-        },
-    }
+    if nested_changed is not None:
+        output = {
+            "admin_overrides": nested_admin,
+            "runtime_changes": nested_changed,
+            "runtime_only_keys": nested_runtime,
+        }
+    else:
+        output = {
+            "admin_overrides": {
+                k: v for k, v in sorted(admin_set.items())
+            },
+            "runtime_changes": {
+                k: v for k, v in sorted(changed_from_default.items())
+            },
+            "runtime_only_keys": {
+                k: v for k, v in sorted(runtime_only.items())
+            },
+        }
     print(json.dumps(output, indent=2))
 
 
@@ -226,6 +381,11 @@ def main():
         "--json",
         action="store_true",
         help="Output in JSON format instead of human-readable",
+    )
+    parser.add_argument(
+        "--nested",
+        action="store_true",
+        help="Show output with nested key hierarchy (tree view)",
     )
     parser.add_argument(
         "--conf-file",
@@ -275,9 +435,24 @@ def main():
     )
 
     if args.json:
-        print_json_output(changed_from_default, admin_set, runtime_only)
+        if args.nested:
+            nested_changed, nested_admin, nested_runtime = compute_nested_diff(
+                current_values, default_values, admin_values
+            )
+            print_json_output(
+                changed_from_default, admin_set, runtime_only,
+                nested_changed, nested_admin, nested_runtime
+            )
+        else:
+            print_json_output(changed_from_default, admin_set, runtime_only)
     else:
-        print_report(changed_from_default, admin_set, runtime_only)
+        if args.nested:
+            nested_changed, nested_admin, nested_runtime = compute_nested_diff(
+                current_values, default_values, admin_values
+            )
+            print_nested_report(nested_changed, nested_admin, nested_runtime)
+        else:
+            print_report(changed_from_default, admin_set, runtime_only)
 
 
 if __name__ == "__main__":
