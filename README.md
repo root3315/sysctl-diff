@@ -22,8 +22,14 @@ You tweak `sysctl.conf`, reboot, and wonder: did my settings actually stick? Or 
 # Basic usage — show all differences
 sudo python3 sysctl_diff.py
 
+# Tree view — grouped by namespace hierarchy
+sudo python3 sysctl_diff.py --nested
+
 # JSON output for scripting
 sudo python3 sysctl_diff.py --json
+
+# Nested JSON output
+sudo python3 sysctl_diff.py --json --nested
 
 # Check a specific key
 sudo python3 sysctl_diff.py --key net.ipv4.ip_forward
